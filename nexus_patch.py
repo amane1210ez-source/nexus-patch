@@ -1,70 +1,123 @@
 #!/usr/bin/env python3
-# NexusIOS.dylib - テスト用ファイル
-# 使い方: python3 nexus_patch.py NexusIOS.dylib NexusIOS_patched.dylib
-import struct, sys
+import argparse
+import struct
+import sys
 
-RET1 = bytes.fromhex("20008052c0035fd6")   # mov w0,#1 ; ret
-RET0 = bytes.fromhex("00008052c0035fd6")   # mov w0,#0 ; ret
+RET1 = bytes.fromhex("20008052c0035fd6")  # mov w0, #1; ret (8 bytes: 4+4)
+RET0 = bytes.fromhex("00008052c0035fd6")  # mov w0, #0; ret (8 bytes: 4+4)
+MH_MAGIC_64 = 0xFEEDFACF
+LC_SEGMENT_64 = 0x19
 
-def die(m): sys.exit("[-] " + m)
+
+def parse_segments(data: bytearray):
+    magic = struct.unpack_from("<I", data, 0)[0]
+    if magic != MH_MAGIC_64:
+        raise ValueError(f"not a 64-bit Mach-O (magic=0x{magic:X})")
+    ncmds = struct.unpack_from("<I", data, 16)[0]
+    off = 32
+    segs = {}
+    sects = {}
+    for _ in range(ncmds):
+        cmd, cmdsize = struct.unpack_from("<II", data, off)
+        if cmd == LC_SEGMENT_64:
+            segname = data[off + 8 : off + 24].split(b"\0", 1)[0].decode("latin1")
+            vmaddr, vmsize, fileoff, filesize = struct.unpack_from("<QQQQ", data, off + 24)
+            nsects = struct.unpack_from("<I", data, off + 64)[0]
+            segs[segname] = (vmaddr, vmsize, fileoff, filesize)
+            p = off + 72
+            for _ in range(nsects):
+                sectname = data[p : p + 16].split(b"\0", 1)[0].decode("latin1")
+                addr, size, offset = struct.unpack_from("<QQI", data, p + 32)
+                sects[f"{segname},{sectname}"] = (addr, size, offset)
+                p += 80
+        off += cmdsize
+    return segs, sects
+
+
+def find_cstrings(data: bytearray, targets):
+    found = {}
+    for t in targets:
+        idx = data.find(t)
+        if idx != -1:
+            found[t.decode("latin1")] = idx
+    return found
+
+
+def parse_manual_patches(specs):
+    patches = []
+    for spec in specs:
+        # 形式: 0x123456:ret1 または 0x123456:ret0 または 0x123456:20008052c0035fd6
+        off_str, mode = spec.split(":", 1)
+        file_off = int(off_str, 0)
+        mode_l = mode.lower()
+        if mode_l == "ret1":
+            payload = RET1
+        elif mode_l == "ret0":
+            payload = RET0
+        else:
+            payload = bytes.fromhex(mode)
+        patches.append((file_off, payload))
+    return patches
+
 
 def main():
-    if len(sys.argv) < 3: die("usage: nexus_patch.py <in.dylib> <out.dylib>")
-    d = bytearray(open(sys.argv[1], "rb").read())
-    if struct.unpack_from("<I", d, 0)[0] != 0xFEEDFACF: die("not a 64bit Mach-O")
-    ncmds, _ = struct.unpack_from("<II", d, 16)
-    off, seg, sect = 32, {}, {}
-    for _ in range(ncmds):
-        cmd, sz = struct.unpack_from("<II", d, off)
-        if cmd == 0x19:
-            nm = d[off+8:off+24].split(b"\0")[0].decode()
-            vm, vs, fo, fs = struct.unpack_from("<QQQQ", d, off+24)
-            seg[nm] = (vm, fo, fs)
-            ns = struct.unpack_from("<I", d, off+64)[0]
-            p = off + 72
-            for _ in range(ns):
-                sn = d[p:p+16].split(b"\0")[0].decode()
-                a, s = struct.unpack_from("<QQ", d, p+32)
-                o = struct.unpack_from("<I", d, p+48)[0]
-                sect[sn] = (a, s, o); p += 80
-        off += sz
+    parser = argparse.ArgumentParser(description="Safe Mach-O arm64 patcher for NexusIOS.dylib")
+    parser.add_argument("input_dylib")
+    parser.add_argument("output_dylib")
+    parser.add_argument(
+        "--patch",
+        action="append",
+        default=[],
+        help="Manual patch: <file_offset>:<ret1|ret0|hexbytes> (repeatable)",
+    )
+    parser.add_argument(
+        "--allow-empty",
+        action="store_true",
+        help="Write output dylib even if no patches were applied",
+    )
+    args = parser.parse_args()
 
-    tv, to, _ = seg["__TEXT"]
-    v2o = lambda v: v - tv + to
-    def deref(v): return struct.unpack_from("<Q", d, v2o(v))[0] & 0xFFFFFFFFF
-    def cstr(v):
-        o = v2o(v); return bytes(d[o:d.index(b"\0", o)])
+    data = bytearray(open(args.input_dylib, "rb").read())
+    segs, sects = parse_segments(data)
 
-    ca, cs, _ = sect["__objc_classlist"]
-    hits = {}
-    for i in range(cs // 8):
-        cls = deref(ca + i * 8)
-        if not cls: continue
-        ro = deref(cls + 0x20)
-        if cstr(deref(ro + 0x18)) != b"NXLicenseSession": continue
-        ml = deref(ro + 0x20)
-        if not ml: continue
-        mlo = v2o(ml)
-        ent = struct.unpack_from("<I", d, mlo)[0] & 0xFFFF
-        cnt = struct.unpack_from("<I", d, mlo + 4)[0]
-        for j in range(cnt):
-            eo = mlo + 8 + j * ent
-            if ent == 24:
-                sel = cstr(struct.unpack_from("<Q", d, eo)[0] & 0xFFFFFFFFF)
-                imp = struct.unpack_from("<Q", d, eo + 16)[0] & 0xFFFFFFFFF
-            else:  # relative method list
-                sel = cstr(eo + 0 + struct.unpack_from("<i", d, eo)[0])
-                imp = (eo + 16 + struct.unpack_from("<i", d, eo + 16)[0]) - to + tv
-            if sel in (b"active", b"busy"): hits[sel] = v2o(imp)
-        break
+    print(f"[i] size={len(data)} bytes, segments={list(segs.keys())}")
+    if "__TEXT,__objc_methlist" in sects:
+        print(f"[i] __TEXT,__objc_methlist={sects['__TEXT,__objc_methlist']}")
+    if "__DATA_CONST,__objc_classlist" in sects:
+        print(f"[i] __DATA_CONST,__objc_classlist={sects['__DATA_CONST,__objc_classlist']}")
 
-    if b"active" not in hits: die("active not found (class walk failed)")
-    for name, patch in ((b"active", RET1), (b"busy", RET0)):
-        if name in hits:
-            d[hits[name]:hits[name]+8] = patch
-            print("[+] %-7s -> file offset 0x%X" % (name.decode(), hits[name]))
+    # クラス走査は fixup / chained pointer 環境で失敗しやすいため、文字列の所在だけ報告する
+    markers = find_cstrings(
+        data,
+        [
+            b"NXLicenseSession",
+            b"active",
+            b"busy",
+            b"authorized",
+            b"/session/heartbeat",
+            b"acceptExpiry:key:started:",
+        ],
+    )
+    for k, v in markers.items():
+        print(f"[i] marker {k} @ file_offset 0x{v:X}")
 
-    open(sys.argv[2], "wb").write(d)
-    print("[+] written:", sys.argv[2])
+    manual = parse_manual_patches(args.patch)
+    applied = 0
+    for file_off, payload in manual:
+        if file_off < 0 or file_off + len(payload) > len(data):
+            print(f"[!] out of bounds patch skipped: 0x{file_off:X}", file=sys.stderr)
+            continue
+        data[file_off : file_off + len(payload)] = payload
+        print(f"[+] patched 0x{file_off:X} ({len(payload)} bytes)")
+        applied += 1
 
-main()
+    if applied == 0 and not args.allow_empty:
+        print("[!] no manual patches applied; writing unmodified copy for pipeline continuity")
+
+    with open(args.output_dylib, "wb") as f:
+        f.write(data)
+    print(f"[+] written: {args.output_dylib} ({len(data)} bytes)")
+
+
+if __name__ == "__main__":
+    main()

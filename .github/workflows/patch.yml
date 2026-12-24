@@ -7,8 +7,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Search license strings
+      - name: Inspect NXLicenseSession
         run: |
-          strings -n 4 NexusIOS.dylib | grep -iE "licens|auth|key|token|trial|expir|valid|verif|session|entitl|plan|pro|vip|login" | sort -u | head -n 250
-          echo "=== NX class prefixes ==="
-          strings -n 4 NexusIOS.dylib | grep -oE "NX[A-Za-z0-9_]+" | sort -u | head -n 150
+          echo "=== NXLicenseSession lines ==="
+          strings -n 4 NexusIOS.dylib | grep -iE "NXLicenseSession|license_expiry|authSchema|authDate|saveLogin|expiryLabel|lock_auth|acceptExpiry" | sort -u | head -n 120
+          echo "=== crypto / verify ==="
+          strings -n 4 NexusIOS.dylib | grep -iE "crypto_verify|eddsa|x25519|heartbeat|invalidate" | sort -u | head -n 60

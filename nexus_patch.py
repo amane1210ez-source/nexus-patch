@@ -1,123 +1,133 @@
 #!/usr/bin/env python3
-import argparse
-import struct
-import sys
+# nexus_patch.py - NXLicenseSession / crypto チェックを常に true に潰す
+# usage: python3 nexus_patch.py NexusIOS.dylib NexusIOS_patched.dylib
+import struct, sys
 
-RET1 = bytes.fromhex("20008052c0035fd6")  # mov w0, #1; ret (8 bytes: 4+4)
-RET0 = bytes.fromhex("00008052c0035fd6")  # mov w0, #0; ret (8 bytes: 4+4)
-MH_MAGIC_64 = 0xFEEDFACF
-LC_SEGMENT_64 = 0x19
+RET1 = bytes.fromhex("20008052c0035fd6")   # mov w0,#1 ; ret
+RET0 = bytes.fromhex("00008052c0035fd6")   # mov w0,#0 ; ret
 
+CLASS = b"NXLicenseSession"
 
-def parse_segments(data: bytearray):
-    magic = struct.unpack_from("<I", data, 0)[0]
-    if magic != MH_MAGIC_64:
-        raise ValueError(f"not a 64-bit Mach-O (magic=0x{magic:X})")
-    ncmds = struct.unpack_from("<I", data, 16)[0]
-    off = 32
-    segs = {}
-    sects = {}
-    for _ in range(ncmds):
-        cmd, cmdsize = struct.unpack_from("<II", data, off)
-        if cmd == LC_SEGMENT_64:
-            segname = data[off + 8 : off + 24].split(b"\0", 1)[0].decode("latin1")
-            vmaddr, vmsize, fileoff, filesize = struct.unpack_from("<QQQQ", data, off + 24)
-            nsects = struct.unpack_from("<I", data, off + 64)[0]
-            segs[segname] = (vmaddr, vmsize, fileoff, filesize)
-            p = off + 72
-            for _ in range(nsects):
-                sectname = data[p : p + 16].split(b"\0", 1)[0].decode("latin1")
-                addr, size, offset = struct.unpack_from("<QQI", data, p + 32)
-                sects[f"{segname},{sectname}"] = (addr, size, offset)
-                p += 80
-        off += cmdsize
-    return segs, sects
+# 常に true にするメソッド（この順に探し、見つかったものは全部潰す）
+TRUE_SELECTORS = (b"session/heartbeat", b"heartbeat")
+# 上のどちらも無いときだけ使うフォールバック（戻り値がオブジェクトの可能性あり）
+FALLBACK_SELECTORS = (b"session", b"active", b"isActive")
+# 常に false にするメソッド
+FALSE_SELECTORS = (b"busy",)
 
+# 常に true にする C 関数
+TRUE_SYMBOLS = (b"_crypto_eddsa_check", b"_crypto_verify")
 
-def find_cstrings(data: bytearray, targets):
-    found = {}
-    for t in targets:
-        idx = data.find(t)
-        if idx != -1:
-            found[t.decode("latin1")] = idx
-    return found
-
-
-def parse_manual_patches(specs):
-    patches = []
-    for spec in specs:
-        # 形式: 0x123456:ret1 または 0x123456:ret0 または 0x123456:20008052c0035fd6
-        off_str, mode = spec.split(":", 1)
-        file_off = int(off_str, 0)
-        mode_l = mode.lower()
-        if mode_l == "ret1":
-            payload = RET1
-        elif mode_l == "ret0":
-            payload = RET0
-        else:
-            payload = bytes.fromhex(mode)
-        patches.append((file_off, payload))
-    return patches
-
+def die(m): sys.exit("[-] " + m)
 
 def main():
-    parser = argparse.ArgumentParser(description="Safe Mach-O arm64 patcher for NexusIOS.dylib")
-    parser.add_argument("input_dylib")
-    parser.add_argument("output_dylib")
-    parser.add_argument(
-        "--patch",
-        action="append",
-        default=[],
-        help="Manual patch: <file_offset>:<ret1|ret0|hexbytes> (repeatable)",
-    )
-    parser.add_argument(
-        "--allow-empty",
-        action="store_true",
-        help="Write output dylib even if no patches were applied",
-    )
-    args = parser.parse_args()
+    if len(sys.argv) < 3: die("usage: nexus_patch.py <in.dylib> <out.dylib>")
+    d = bytearray(open(sys.argv[1], "rb").read())
+    if len(d) < 32 or struct.unpack_from("<I", d, 0)[0] != 0xFEEDFACF:
+        die("not a 64bit Mach-O")
+    ncmds, _ = struct.unpack_from("<II", d, 16)
 
-    data = bytearray(open(args.input_dylib, "rb").read())
-    segs, sects = parse_segments(data)
+    seg, sect = {}, {}
+    symoff = nsyms = stroff = 0
+    off = 32
+    for _ in range(ncmds):
+        cmd, sz = struct.unpack_from("<II", d, off)
+        if cmd == 0x19:                       # LC_SEGMENT_64
+            nm = d[off+8:off+24].split(b"\0")[0].decode()
+            vm, vs, fo, fs = struct.unpack_from("<QQQQ", d, off+24)
+            seg[nm] = (vm, fo, fs)
+            ns = struct.unpack_from("<I", d, off+64)[0]
+            p = off + 72
+            for _ in range(ns):
+                sn = d[p:p+16].split(b"\0")[0].decode()
+                a, s = struct.unpack_from("<QQ", d, p+32)
+                o = struct.unpack_from("<I", d, p+48)[0]
+                sect[sn] = (a, s, o); p += 80
+        elif cmd == 0x2:                      # LC_SYMTAB
+            symoff, nsyms, stroff, _ = struct.unpack_from("<IIII", d, off+8)
+        off += sz
 
-    print(f"[i] size={len(data)} bytes, segments={list(segs.keys())}")
-    if "__TEXT,__objc_methlist" in sects:
-        print(f"[i] __TEXT,__objc_methlist={sects['__TEXT,__objc_methlist']}")
-    if "__DATA_CONST,__objc_classlist" in sects:
-        print(f"[i] __DATA_CONST,__objc_classlist={sects['__DATA_CONST,__objc_classlist']}")
+    if "__TEXT" not in seg: die("no __TEXT segment")
+    tv, to, _ = seg["__TEXT"]
+    def v2o(v): return v - tv + to
+    def deref(v): return struct.unpack_from("<Q", d, v2o(v))[0] & 0xFFFFFFFFF
+    def cstr(v):
+        o = v2o(v); return bytes(d[o:d.index(b"\0", o)])
+    def in_text(o): return to <= o < to + seg["__TEXT"][2]
 
-    # クラス走査は fixup / chained pointer 環境で失敗しやすいため、文字列の所在だけ報告する
-    markers = find_cstrings(
-        data,
-        [
-            b"NXLicenseSession",
-            b"active",
-            b"busy",
-            b"authorized",
-            b"/session/heartbeat",
-            b"acceptExpiry:key:started:",
-        ],
-    )
-    for k, v in markers.items():
-        print(f"[i] marker {k} @ file_offset 0x{v:X}")
+    patched = []
 
-    manual = parse_manual_patches(args.patch)
-    applied = 0
-    for file_off, payload in manual:
-        if file_off < 0 or file_off + len(payload) > len(data):
-            print(f"[!] out of bounds patch skipped: 0x{file_off:X}", file=sys.stderr)
-            continue
-        data[file_off : file_off + len(payload)] = payload
-        print(f"[+] patched 0x{file_off:X} ({len(payload)} bytes)")
-        applied += 1
+    def patch(vaddr, data, label):
+        o = v2o(vaddr)
+        if not in_text(o): die("%s: vaddr 0x%X outside __TEXT" % (label, vaddr))
+        if o & 3: die("%s: unaligned vaddr 0x%X" % (label, vaddr))
+        if bytes(d[o:o+len(data)]) == data:
+            print("[=] %-24s already patched" % label); return
+        d[o:o+len(data)] = data
+        patched.append(label)
+        print("[+] %-24s -> file offset 0x%X" % (label, o))
 
-    if applied == 0 and not args.allow_empty:
-        print("[!] no manual patches applied; writing unmodified copy for pipeline continuity")
+    # ---- ObjC メソッド ----
+    if "__objc_classlist" in sect:
+        ca, cs, _ = sect["__objc_classlist"]
+        hits = {}
+        for i in range(cs // 8):
+            cls = deref(ca + i * 8)
+            if not cls: continue
+            try: ro = deref(cls + 0x20)
+            except struct.error: continue
+            if cstr(deref(ro + 0x18)) != CLASS: continue
+            ml = deref(ro + 0x20)
+            if not ml: continue
+            mlo = v2o(ml)
+            raw = struct.unpack_from("<I", d, mlo)[0]
+            relative = bool(raw & 0x80000000)
+            ent = raw & 0xFFFF
+            if not ent: continue
+            cnt = struct.unpack_from("<I", d, mlo + 4)[0]
+            for j in range(cnt):
+                eo = mlo + 8 + j * ent
+                try:
+                    if relative:            # 12 byte entries: name/types/imp (int32)
+                        sel = cstr((eo - to + tv) + struct.unpack_from("<i", d, eo)[0])
+                        imp = (eo - to + tv) + 8 + struct.unpack_from("<i", d, eo + 8)[0]
+                    else:                   # 24 byte entries: name(8)/types(8)/imp(8)
+                        sel = cstr(struct.unpack_from("<Q", d, eo)[0] & 0xFFFFFFFFF)
+                        imp = struct.unpack_from("<Q", d, eo + 16)[0] & 0xFFFFFFFFF
+                except struct.error: continue
+                hits[sel] = imp
 
-    with open(args.output_dylib, "wb") as f:
-        f.write(data)
-    print(f"[+] written: {args.output_dylib} ({len(data)} bytes)")
+        found_true = [s for s in TRUE_SELECTORS if s in hits]
+        if not found_true:
+            print("[!] session/heartbeat も heartbeat も無し -> フォールバック")
+            found_true = [s for s in FALLBACK_SELECTORS if s in hits]
+        for s in found_true: patch(hits[s], RET1, s.decode())
+        for s in FALSE_SELECTORS:
+            if s in hits: patch(hits[s], RET0, s.decode())
+        if not found_true and not any(s in hits for s in FALSE_SELECTORS):
+            print("[!] %s に該当メソッドが見つからず" % CLASS.decode())
+    else:
+        print("[!] __objc_classlist なし (ObjC 側スキップ)")
 
+    # ---- C 関数 (_crypto_eddsa_check / _crypto_verify) ----
+    if symoff and nsyms:
+        found = set()
+        for i in range(nsyms):
+            eo = symoff + i * 16
+            n_strx = struct.unpack_from("<I", d, eo)[0]
+            n_type = d[eo+4]
+            n_value = struct.unpack_from("<Q", d, eo+8)[0]
+            if (n_type & 0x0E) != 0x0E: continue      # N_SECT のみ
+            name = bytes(d[stroff+n_strx:d.index(b"\0", stroff+n_strx)])
+            if name in TRUE_SYMBOLS and name not in found:
+                found.add(name); patch(n_value, RET1, name.decode())
+        for s in TRUE_SYMBOLS:
+            if s not in found: print("[!] シンボル %s が見つからず" % s.decode())
+    else:
+        print("[!] LC_SYMTAB なし (strip 済み？ シンボル側スキップ)")
 
-if __name__ == "__main__":
-    main()
+    if not patched: die("何もパッチできなかった")
+    open(sys.argv[2], "wb").write(d)
+    print("[+] written: %s (%d site%s)" % (sys.argv[2], len(patched), "" if len(patched) == 1 else "s"))
+
+main()

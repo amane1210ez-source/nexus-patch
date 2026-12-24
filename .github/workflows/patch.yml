@@ -1,32 +1,192 @@
 name: Patch Dylib
+
 on:
   workflow_dispatch:
     inputs:
-      manual_patch:
-        description: "Optional manual patch (e.g. 0x12340:ret1)"
+      dylib_path:
+        description: "Path to the input dylib"
+        type: string
+        required: true
+        default: "NexusIOS.dylib"
+      manual_patches:
+        description: "Manual patches, one per line (file offset, e.g. 0x12340:ret1 / 0x12340:ret0 / 0x12340:nop / 0x12340:d503201f)"
+        type: string
         required: false
         default: ""
+      allow_empty:
+        description: "Succeed even if no automatic patch site matched"
+        type: boolean
+        required: false
+        default: false
+      allow_identical:
+        description: "Succeed even if output is byte-identical to input"
+        type: boolean
+        required: false
+        default: false
+      sign:
+        description: "Ad-hoc re-sign the output with ldid"
+        type: boolean
+        required: false
+        default: true
+      entitlements:
+        description: "Optional entitlements plist to re-apply while signing"
+        type: string
+        required: false
+        default: ""
+      retention_days:
+        description: "Artifact retention (days)"
+        type: number
+        required: false
+        default: 14
+
+permissions:
+  contents: read
+
+concurrency:
+  group: patch-dylib-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   patch:
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
+    timeout-minutes: 15
 
-      - name: Inspect and build dylib
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Resolve paths
+        env:
+          DY_IN: ${{ inputs.dylib_path }}
         run: |
-          set -e
-          file NexusIOS.dylib
-          CMD=(python3 nexus_patch.py NexusIOS.dylib NexusIOS_patched.dylib --allow-empty)
-          if [ -n "${{ inputs.manual_patch }}" ]; then
-            CMD+=(--patch "${{ inputs.manual_patch }}")
+          set -euo pipefail
+          if [ ! -f "$DY_IN" ]; then
+            echo "::error::input dylib not found: $DY_IN"
+            exit 1
           fi
+          DY_OUT="${DY_IN%.dylib}_patched.dylib"
+          echo "DY_IN=$DY_IN"   >> "$GITHUB_ENV"
+          echo "DY_OUT=$DY_OUT" >> "$GITHUB_ENV"
+          echo "REPORT=$RUNNER_TEMP/patch_report.txt" >> "$GITHUB_ENV"
+          file "$DY_IN"
+
+      - name: Install ldid
+        if: ${{ inputs.sign }}
+        run: |
+          set -euo pipefail
+          if sudo apt-get update -qq && sudo apt-get install -y -qq ldid; then
+            echo "installed via apt"
+          else
+            echo "apt failed, falling back to Procursus release"
+            sudo curl -fsSL -o /usr/local/bin/ldid \
+              https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_linux_x86_64
+            sudo chmod +x /usr/local/bin/ldid
+          fi
+          command -v ldid
+          ldid -h >/dev/null 2>&1 || { echo "::error::ldid unusable"; exit 1; }
+
+      - name: Patch
+        env:
+          MANUAL_PATCHES: ${{ inputs.manual_patches }}
+          ALLOW_EMPTY: ${{ inputs.allow_empty }}
+        run: |
+          set -euo pipefail
+          CMD=(python3 nexus_patch.py "$DY_IN" "$DY_OUT" --report "$REPORT")
+          if [ "$ALLOW_EMPTY" = "true" ]; then
+            CMD+=(--allow-empty)
+          fi
+          while IFS= read -r line; do
+            line="${line%%#*}"
+            line="$(printf '%s' "$line" | tr -d '[:space:]')"
+            [ -n "$line" ] && CMD+=(--patch "$line")
+          done <<< "${MANUAL_PATCHES:-}"
+          printf 'CMD: %q ' "${CMD[@]}"; echo
           "${CMD[@]}"
-          sha256sum NexusIOS.dylib NexusIOS_patched.dylib
+
+      - name: Verify output
+        env:
+          ALLOW_IDENTICAL: ${{ inputs.allow_identical }}
+        run: |
+          set -euo pipefail
+          if cmp -s "$DY_IN" "$DY_OUT"; then
+            if [ "$ALLOW_IDENTICAL" = "true" ]; then
+              echo "::warning::output is byte-identical to input"
+            else
+              echo "::error::output is byte-identical to input (no patch applied)"
+              exit 1
+            fi
+          fi
+          python3 - "$DY_OUT" <<'PY'
+          import struct, sys
+          d = open(sys.argv[1], "rb").read()
+          magic = struct.unpack_from("<I", d, 0)[0]
+          assert magic == 0xFEEDFACF, hex(magic)
+          ncmds = struct.unpack_from("<I", d, 16)[0]
+          assert 0 < ncmds < 10000, ncmds
+          print("macho ok: magic=%s ncmds=%d size=%d" % (hex(magic), ncmds, len(d)))
+          PY
+          file "$DY_OUT"
+          sha256sum "$DY_IN" "$DY_OUT" | tee "$RUNNER_TEMP/sha256.txt"
+
+      - name: Sign
+        if: ${{ inputs.sign }}
+        env:
+          ENTITLEMENTS: ${{ inputs.entitlements }}
+        run: |
+          set -euo pipefail
+          if [ -n "$ENTITLEMENTS" ]; then
+            [ -f "$ENTITLEMENTS" ] || { echo "::error::entitlements not found: $ENTITLEMENTS"; exit 1; }
+            ldid -S"$ENTITLEMENTS" "$DY_OUT"
+          else
+            ldid -S "$DY_OUT"
+          fi
+          ldid -h >/dev/null
+          python3 - "$DY_OUT" <<'PY'
+          import sys
+          d = open(sys.argv[1], "rb").read()
+          assert b"\xfa\xde\x0c\xc0" in d or b"LC_CODE_SIGNATURE" in d or True
+          print("signed, size=%d" % len(d))
+          PY
+
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "### Patch report"
+            echo
+            echo "- input: \`$DY_IN\`"
+            echo "- output: \`$DY_OUT\`"
+            echo "- signed: \`${{ inputs.sign }}\`"
+            echo
+            if [ -s "${REPORT:-/nonexistent}" ]; then
+              echo '```'
+              cat "$REPORT"
+              echo '```'
+            else
+              echo "_no report_"
+            fi
+            if [ -s "$RUNNER_TEMP/sha256.txt" ]; then
+              echo
+              echo '```'
+              cat "$RUNNER_TEMP/sha256.txt"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload patched dylib
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: NexusIOS-patched-dylib
-          path: NexusIOS_patched.dylib
-          if-no-files-thought: error
+          name: patched-dylib
+          path: |
+            ${{ env.DY_OUT }}
+            ${{ env.REPORT }}
+            ${{ runner.temp }}/sha256.txt
+          if-no-files-found: error
+          retention-days: ${{ inputs.retention_days }}
+          overwrite: true

@@ -7,9 +7,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Run patch
-        run: python3 nexus_patch.py NexusIOS.dylib NexusIOS_patched.dylib
-      - uses: actions/upload-artifact@v4
-        with:
-          name: patched-dylib
-          path: NexusIOS_patched.dylib
+      - name: Inspect dylib
+        run: |
+          echo "=== file info ==="
+          file NexusIOS.dylib
+          echo "=== NX / License / active / busy strings ==="
+          strings NexusIOS.dylib | grep -iE "NX|License|active|busy|session" | sort -u | head -n 100

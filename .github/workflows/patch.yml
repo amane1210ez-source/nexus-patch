@@ -7,9 +7,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Inspect NXLicenseSession
+      - name: Inspect symbols and script
         run: |
-          echo "=== NXLicenseSession lines ==="
-          strings -n 4 NexusIOS.dylib | grep -iE "NXLicenseSession|license_expiry|authSchema|authDate|saveLogin|expiryLabel|lock_auth|acceptExpiry" | sort -u | head -n 120
-          echo "=== crypto / verify ==="
-          strings -n 4 NexusIOS.dylib | grep -iE "crypto_verify|eddsa|x25519|heartbeat|invalidate" | sort -u | head -n 60
+          echo "=== nexus_patch.py ==="
+          cat nexus_patch.py || true
+          echo "=== nm / symbols ==="
+          nm -gU NexusIOS.dylib 2>/dev/null | grep -iE "License|active|authorized|expiry|heartbeat|crypto_verify|eddsa" | head -n 120 || true
+          echo "=== otool / sections ==="
+          otool -l NexusIOS.dylib 2>/dev/null | grep -E "segname|sectname|vmaddr|offset|size" | head -n 80 || true

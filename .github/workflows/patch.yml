@@ -1,17 +1,32 @@
 name: Patch Dylib
 on:
   workflow_dispatch:
+    inputs:
+      manual_patch:
+        description: "Optional manual patch (e.g. 0x12340:ret1)"
+        required: false
+        default: ""
 
 jobs:
   patch:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Inspect symbols and script
+
+      - name: Inspect and build dylib
         run: |
-          echo "=== nexus_patch.py ==="
-          cat nexus_patch.py || true
-          echo "=== nm / symbols ==="
-          nm -gU NexusIOS.dylib 2>/dev/null | grep -iE "License|active|authorized|expiry|heartbeat|crypto_verify|eddsa" | head -n 120 || true
-          echo "=== otool / sections ==="
-          otool -l NexusIOS.dylib 2>/dev/null | grep -E "segname|sectname|vmaddr|offset|size" | head -n 80 || true
+          set -e
+          file NexusIOS.dylib
+          CMD=(python3 nexus_patch.py NexusIOS.dylib NexusIOS_patched.dylib --allow-empty)
+          if [ -n "${{ inputs.manual_patch }}" ]; then
+            CMD+=(--patch "${{ inputs.manual_patch }}")
+          fi
+          "${CMD[@]}"
+          sha256sum NexusIOS.dylib NexusIOS_patched.dylib
+
+      - name: Upload patched dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: NexusIOS-patched-dylib
+          path: NexusIOS_patched.dylib
+          if-no-files-thought: error
